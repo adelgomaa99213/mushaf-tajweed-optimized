@@ -1,0 +1,160 @@
+name: Build Android (APK + AAB)
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Find and extract project archive (any ZIP filename)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -f "$GITHUB_WORKSPACE/package.json" ]]; then
+            PROJECT_DIR="$GITHUB_WORKSPACE"
+          else
+            mkdir -p "$GITHUB_WORKSPACE/_github_source"
+            ARCHIVE=""
+            LIST="$RUNNER_TEMP/zip-list.txt"
+            while IFS= read -r -d '' candidate; do
+              # لا نستخدم grep -q داخل pipe مع pipefail (يسبب SIGPIPE وفشلاً متقطعاً)
+              unzip -Z1 "$candidate" > "$LIST" 2>/dev/null || continue
+              if grep -Eq '(^|/)package\.json$' "$LIST"; then ARCHIVE="$candidate"; break; fi
+            done < <(find "$GITHUB_WORKSPACE" -maxdepth 4 -type f -iname '*.zip' ! -path '*/_github_source/*' -print0 | sort -z)
+
+            if [[ -n "$ARCHIVE" ]]; then
+              echo "Extracting source archive: $(basename "$ARCHIVE")"
+              unzip -q -o "$ARCHIVE" -d "$GITHUB_WORKSPACE/_github_source"
+              SEARCH_ROOT="$GITHUB_WORKSPACE/_github_source"
+            else
+              SEARCH_ROOT="$GITHUB_WORKSPACE"
+            fi
+
+            find "$SEARCH_ROOT" -maxdepth 7 -type f -name package.json ! -path '*/node_modules/*' -print > "$RUNNER_TEMP/pkg-list.txt"
+            PACKAGE_FILE="$(awk '{ print length, $0 }' "$RUNNER_TEMP/pkg-list.txt" | sort -n | sed -n '1p' | cut -d' ' -f2-)"
+            if [[ -z "$PACKAGE_FILE" ]]; then
+              echo "::error::No package.json found (neither in repository nor in any ZIP archive)."
+              exit 1
+            fi
+            PROJECT_DIR="$(dirname "$PACKAGE_FILE")"
+          fi
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Project directory resolved successfully."
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Install Node dependencies
+        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -f package-lock.json ]]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi
+
+      - name: Run project tests
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: npm test --if-present
+
+      - name: Fetch Quran data (verse index for tafsir/audio)
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: npm run fetch-data --if-present
+
+      # "npm run build" يشغّل تلقائياً prebuild: تنزيل صور المصحف → تحسين الحجم دون فقد → التحقق من الخرائط
+      - name: Build web app (images + optimize + validate)
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: npm run build
+
+      - name: Size report (web assets)
+        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
+        run: |
+          { echo "### Web assets size"; node scripts/size-report.mjs /nonexistent; } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Prepare Android project
+        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! -d android ]]; then npx cap add android; fi
+          npx cap sync android
+          test -f android/gradlew || { echo "::error::Capacitor Android Gradle wrapper not found."; exit 1; }
+          chmod +x android/gradlew
+
+      - name: Configure release signing (real key, or temporary test key)
+        working-directory: ${{ env.PROJECT_DIR }}
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -n "$KEYSTORE_BASE64" && -n "$KEYSTORE_PASSWORD" && -n "$KEY_ALIAS" && -n "$KEY_PASSWORD" ]]; then
+            printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/release.jks"
+            KS_PASS="$KEYSTORE_PASSWORD"; K_ALIAS="$KEY_ALIAS"; K_PASS="$KEY_PASSWORD"
+            echo "Signing with the real release key."
+          else
+            KS_PASS="$(openssl rand -hex 12)"; K_ALIAS="testkey"; K_PASS="$KS_PASS"
+            keytool -genkeypair -keystore "$RUNNER_TEMP/release.jks" -storetype PKCS12 -alias "$K_ALIAS" \
+              -keyalg RSA -keysize 2048 -validity 3650 -storepass "$KS_PASS" -keypass "$K_PASS" \
+              -dname "CN=Test Key, O=Test, C=EG" >/dev/null 2>&1
+            echo "::warning::No signing secrets: APK signed with a generated test key (installable, not for Play Store)."
+          fi
+          echo "::add-mask::$KS_PASS"; echo "::add-mask::$K_PASS"
+          cat android-signing/signing.gradle >> android/app/build.gradle
+          {
+            echo "KEYSTORE_PATH=$RUNNER_TEMP/release.jks"
+            echo "KEYSTORE_PASSWORD=$KS_PASS"
+            echo "KEY_ALIAS=$K_ALIAS"
+            echo "KEY_PASSWORD=$K_PASS"
+          } >> "$GITHUB_ENV"
+
+      - name: Build Android APK and AAB
+        working-directory: ${{ env.PROJECT_DIR }}/android
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./gradlew assembleRelease bundleRelease --no-daemon
+
+      - name: Size report (APK / AAB)
+        working-directory: ${{ env.PROJECT_DIR }}
+        shell: bash
+        run: |
+          { echo "### Android outputs"; node scripts/size-report.mjs | grep -E '\.(apk|aab)' || true; } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # ملفان منفصلان: تحميل الـAPK وحده يوفّر نحو نصف الحجم (AAB مخصّص لـGoogle Play فقط)
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          if-no-files-found: error
+          path: ${{ env.PROJECT_DIR }}/android/app/build/outputs/apk/release/*.apk
+
+      - name: Upload AAB (Google Play only)
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-aab
+          if-no-files-found: error
+          path: ${{ env.PROJECT_DIR }}/android/app/build/outputs/bundle/release/*.aab
